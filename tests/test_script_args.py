@@ -89,8 +89,10 @@ class ScriptArgsTests(unittest.TestCase):
                                         "Reference 3", "Strength 3", "Reference 4", "Strength 4"])
         self.assertEqual(labels[14:21], ["Reference caption", "Reference in negative branch", "Extra reference guidance",
                                          "Reference guidance", "Guidance end", "Guidance correction", "Rescale phi"])
-        self.assertEqual(labels[21:], ["Reference 5", "Strength 5", "Reference 6", "Strength 6",
-                                       "Reference 7", "Strength 7", "Reference 8", "Strength 8"])
+        self.assertEqual(labels[21:29], ["Reference 5", "Strength 5", "Reference 6", "Strength 6",
+                                         "Reference 7", "Strength 7", "Reference 8", "Strength 8"])
+        # newer controls come last: Two characters, then the Mix role of every slot
+        self.assertEqual(labels[29:], ["Two characters", *(f"Mix role {i}" for i in range(1, 9))])
         strengths = [name for _, name in self.script.infotext_fields if "Strength" in str(name)]
         self.assertEqual(strengths, [f"SnapRef Strength {i}" for i in range(1, 9)])
 

@@ -161,8 +161,9 @@ def quantize(w):
 
 
 def write_adapter(path, kind="v2s", fp8=False, meta_key="anima_ref_kv"):
-    """kind: v2a (stream LoRAs, modes cs / char), v2s (+ ref branch "style", mode style) or v2t (+ tgt branch
-    "style_tgt"). Returns the path."""
+    """kind: v2a (stream LoRAs, modes cs / char), v2s (+ ref branch "style", mode style), v2t (+ tgt branch
+    "style_tgt") or v3 (v2s + mode duo with a ref branch "duo_ref" and a tgt branch "duo_tgt", as snapref_v3).
+    Returns the path."""
     tensors = {}
 
     def matrix(key, value):
@@ -204,6 +205,15 @@ def write_adapter(path, kind="v2s", fp8=False, meta_key="anima_ref_kv"):
             for b in range(BLOCKS):
                 for target in TGT_TARGETS:
                     lora(f"anima_ref_kv.branch.style_tgt.blocks.{b}.{target}.", SHAPES[target], gen, "down", "up")
+        if kind == "v3":
+            gen = torch.Generator().manual_seed(3)
+            tensors["anima_ref_kv.mode_embed"] = torch.cat([tensors["anima_ref_kv.mode_embed"], _rand(gen, 1, DIM, scale=0.2)])
+            meta["modes"] = ["cs", "char", "style", "duo"]
+            for name, stream, targets in (("duo_ref", "ref", STYLE_TARGETS), ("duo_tgt", "tgt", SELF)):
+                meta["branches"][name] = {**spec(stream, targets), "modes": ["duo"]}
+                for b in range(BLOCKS):
+                    for target in targets:
+                        lora(f"anima_ref_kv.branch.{name}.blocks.{b}.{target}.", SHAPES[target], gen, "down", "up")
     save_file(tensors, str(path), metadata={meta_key: json.dumps(meta)})
     return path
 

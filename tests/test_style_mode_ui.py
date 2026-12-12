@@ -28,6 +28,7 @@ OLD_RELEASES = {
     'snapref_v1b_fp8.safetensors': '0ppxnhximxr/snapref-v1b',
 }
 V2S, V2S_FP8 = 'snapref_v2s_pre1.safetensors', 'snapref_v2s_pre1_fp8.safetensors'
+V3, V3_FP8 = 'snapref_v3.safetensors', 'snapref_v3_fp8.safetensors'
 
 
 class StyleModeUiTests(unittest.TestCase):
@@ -52,15 +53,16 @@ class StyleModeUiTests(unittest.TestCase):
         values, by_label = self.build()
         mode = by_label['Radio:Mode']
         self.assertIs(values[2], mode)   # argument order unchanged
-        self.assertEqual(mode.args[0], ['Character & Style', 'Character', 'Style'])
+        self.assertEqual(mode.args[0], ['Character & Style', 'Character', 'Style', 'Mix'])
         self.assertEqual(mode.kwargs['value'], 'Character & Style')
-        self.assertEqual(self.mod.MODES, {'Character & Style': 'cs', 'Character': 'char', 'Style': 'style'})
+        self.assertEqual(self.mod.MODES, {'Character & Style': 'cs', 'Character': 'char', 'Style': 'style', 'Mix': 'mix'})
         hint = next(c for c in Component.created if c.kwargs.get('elem_classes') == ['snapref-hint'])
         self.assertEqual(hint.args[0], self.mod.MODE_HINTS['Character & Style'])
         adapter = by_label['Dropdown:SnapRef adapter']
-        for component in (mode, adapter):
-            self.assertEqual([(e[0], e[1]) for e in component.events], [('change', self.mod.update_hint)])
-            self.assertEqual(component.events[0][2]['inputs'], [mode, adapter])
+        two = by_label['Checkbox:Two characters']
+        for component in (mode, adapter, two):
+            self.assertEqual((component.events[0][0], component.events[0][1]), ('change', self.mod.update_hint))
+            self.assertEqual(component.events[0][2]['inputs'], [mode, adapter, two])
             self.assertEqual(component.events[0][2]['outputs'], [hint])
         self.assertNotIn(hint, values)   # the hint is not a script argument
         names = [name for _, name in self.script.infotext_fields if isinstance(name, str)]
@@ -78,6 +80,7 @@ class StyleModeUiTests(unittest.TestCase):
         self.assertEqual(hint('Style', False), self.mod.STYLE_MISSING)
         self.assertIn('has no Style mode', self.mod.STYLE_MISSING)
         self.assertIn('snapref_v2s_pre1', self.mod.STYLE_MISSING)
+        self.assertIn('snapref_v3', self.mod.STYLE_MISSING)
         self.assertEqual(hint('Style', None), hint('Style'))     # unknown: no warning, the run reports it
         self.assertEqual(hint('Style', True), hint('Style'))
         self.assertEqual(hint('Character', False), hint('Character'))   # warning only while Style is selected
@@ -102,18 +105,22 @@ class StyleModeUiTests(unittest.TestCase):
         self.assertIsNone(support('snapref_unknown.safetensors'))
 
     def test_release_list_checksums_and_default(self):
-        self.assertEqual(list(self.mod.RELEASES)[:2], [V2S, V2S_FP8])
-        self.assertEqual({k: self.mod.RELEASES[k] for k in (V2S, V2S_FP8)},
-                         {V2S: '0ppxnhximxr/snapref-v2s', V2S_FP8: '0ppxnhximxr/snapref-v2s'})
-        self.assertEqual({k: v for k, v in self.mod.RELEASES.items() if k not in (V2S, V2S_FP8)}, OLD_RELEASES)
+        self.assertEqual(list(self.mod.RELEASES)[:4], [V3, V3_FP8, V2S, V2S_FP8])
+        self.assertEqual({k: self.mod.RELEASES[k] for k in (V3, V3_FP8, V2S, V2S_FP8)},
+                         {V3: '0ppxnhximxr/snapref-v3', V3_FP8: '0ppxnhximxr/snapref-v3',
+                          V2S: '0ppxnhximxr/snapref-v2s', V2S_FP8: '0ppxnhximxr/snapref-v2s'})
+        self.assertEqual({k: v for k, v in self.mod.RELEASES.items() if k not in (V3, V3_FP8, V2S, V2S_FP8)}, OLD_RELEASES)
         self.assertEqual(self.mod.CHECKSUMS, {
+            V3: (763737160, 'bb386052eb97e8339c26711c05d297fbd5e7e555dedf29ab2f01542b62bbc655'),
+            V3_FP8: (391988064, '453284ed07ca4ffc3e7f51ab1f141d8f08c8cd5e4341fdc74f65a292c209bec8'),
             V2S: (543395968, '95f91797827cbf5efd86e29fac5b2646df1505d46acb20f913877b3c9a429609'),
             V2S_FP8: (278127904, '55a429f078d74f3e144a89d14aaaaedbd9f51c2ac598728f8f0135a6e67a1600')})
         default = self.mod.default_adapter
-        self.assertEqual(default({}), V2S_FP8)
-        self.assertEqual(default({'snapref_mine.safetensors': 'p'}), V2S_FP8)
+        self.assertEqual(default({}), V3_FP8)
+        self.assertEqual(default({'snapref_mine.safetensors': 'p'}), V3_FP8)
         self.assertEqual(default({'snapref_v2a_fp8.safetensors': 'p'}), 'snapref_v2a_fp8.safetensors')
         self.assertEqual(default({'snapref_v2a.safetensors': 'p', V2S: 'p'}), V2S)
+        self.assertEqual(default({V2S_FP8: 'p', V3: 'p'}), V3)
         found = {'snapref_v2a_fp8.safetensors': self.dir / 'a'}
         _, by_label = self.build(found)
         dropdown = by_label['Dropdown:SnapRef adapter']

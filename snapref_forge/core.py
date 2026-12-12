@@ -25,7 +25,38 @@ def block_map(indices, count):
 
 
 BRANCH_PREFIX = 'anima_ref_kv.branch.'
-BRANCH_MODES = ('style',)   # modes that exist only through a branch; cs / char work with every adapter
+BRANCH_MODES = ('style','duo','char_duo')   # modes that exist only through a branch; cs / char work with every adapter
+# Two characters (SnapRef v3 and later, as the ComfyUI node): with the check on, every character picture is a
+# different character, two at most (one picture = one of the two, the prompt describes the other). The pictures are
+# read as before; what changes is the mode they are read in: cs -> "duo", the adapter's own mode for it (its embedding
+# row and its reference and target branches, as trained), char -> "char_duo", the char row with the same branches.
+DUO_OF = {'cs':'duo','char':'char_duo'}
+DUO_MODES = tuple(DUO_OF.values())
+DUO_MAX = 2   # one picture per character; more than one picture of a character was never trained
+# Mix: every picture has its own mode, so a character picture and a style picture work together. A style picture is
+# read from 10/28 of the model's depth on (block 10 of 28, block 14 of Anima 2.9B's 40), where its style is read
+# (measured on snapref_v2s_pre1, ComfyUI node mix_rules.STYLE_FROM); before that its keys are left out of the call.
+MIX_MODES = ('cs','char','style')
+STYLE_FROM = 10 / 28
+
+
+def duo_mode(mode, on=True):
+    """The mode of a picture with the two-characters check on (off, or a style picture: unchanged)."""
+    return DUO_OF.get(mode,mode) if on else mode
+
+
+def check_duo(count):
+    """count: the character pictures read with the two-characters check on."""
+    if count > DUO_MAX:
+        raise ValueError(f'SnapRef: with Two characters on, give one picture per character, {DUO_MAX} at most '
+                         f'({count} given). Several pictures of the same character work only with it off.')
+
+
+def first_block(mode, n_blocks):
+    """Mix: the first block that reads a picture of this mode (mix_rules.first_block)."""
+    if mode != 'style':
+        return 0
+    return min(max(math.floor(STYLE_FROM * n_blocks + 0.5),0),n_blocks - 1)
 
 
 class Adapter:
@@ -94,15 +125,30 @@ class Adapter:
         return out
 
     def branches_for(self, mode):
-        """The branches that run in this mode, in metadata order (style_branch.branches_for); () for cs / char."""
+        """The branches that run in this mode, in metadata order (style_branch.branches_for); () for cs / char.
+        char_duo runs the branches of duo."""
+        mode = 'duo' if mode == 'char_duo' else mode
         return tuple(name for name, b in self.branches.items() if mode in b['modes'])
 
+    @staticmethod
+    def row_mode(mode):
+        """The mode whose embedding row the reference is encoded with: its own, except char_duo (the char row)."""
+        return 'char' if mode == 'char_duo' else mode
+
     def check_mode(self, mode, label=None):
-        """cs / char: never an error here (as before). style: the adapter must list the mode, carry its mode_embed
-        row and a branch for it; otherwise a clear error before any encoding (wording of the ComfyUI node)."""
+        """cs / char: never an error here (as before). style / two characters: the adapter must list the mode, carry
+        its mode_embed row and a branch for it; otherwise a clear error before any encoding (wording of the ComfyUI
+        node)."""
         if mode not in BRANCH_MODES:
             return
         label = label or self.name
+        if mode in DUO_MODES:
+            row = self.row_mode(mode)
+            if 'duo' not in self.modes or row not in self.modes or self.mode_embed is None \
+                    or self.mode_embed.shape[0] <= self.modes.index(row) or not self.branches_for(mode):
+                raise ValueError(f"SnapRef: {label} has no 2-character branch (its modes: {', '.join(self.modes)}). "
+                                 'Turn Two characters off, or use an adapter that has one (SnapRef v3 or later).')
+            return
         if mode not in self.modes:
             raise ValueError(f"SnapRef: {label} has no '{mode}' mode (its modes: {', '.join(self.modes)}). "
                              "Style mode needs an adapter with a style branch, e.g. snapref_v2s_pre; "
@@ -149,7 +195,28 @@ def has_style(meta):
         isinstance(b, dict) and 'style' in (b.get('modes') or []) for b in branches.values())
 
 
+def has_duo(meta):
+    """Two characters needs the duo mode in the adapter's list and a branch that runs in it (adapter_info._summary)."""
+    modes = [str(m) for m in meta.get('modes', ['cs'])]
+    branches = meta.get('branches') or {}
+    return 'duo' in modes and isinstance(branches, dict) and any(
+        isinstance(b, dict) and 'duo' in (b.get('modes') or []) for b in branches.values())
+
+
 MAX_REFERENCES = 8   # as the ComfyUI SnapRef node
+
+
+def decode_image(image):
+    """A panel slot's value -> PIL image: the picture itself, or (API calls) its base64 text or data URL."""
+    if isinstance(image,str):
+        try:
+            encoded = image.split(',',1)[1] if image.startswith('data:') else image
+            with Image.open(io.BytesIO(base64.b64decode(encoded,validate=True))) as decoded:
+                image = decoded.copy()
+        except Exception as exc:
+            raise ValueError('Reference must be an image or a base64-encoded image.') from exc
+    if not isinstance(image,Image.Image): raise ValueError('Invalid reference image')
+    return image
 
 
 def select_references(images, weights, layout):
@@ -162,14 +229,7 @@ def select_references(images, weights, layout):
         if not math.isfinite(float(weight)) or not 0 <= float(weight) <= 2:
             raise ValueError('Reference strengths must be finite numbers between 0 and 2.')
         if image is None or weight == 0: continue
-        if isinstance(image,str):
-            try:
-                encoded = image.split(',',1)[1] if image.startswith('data:') else image
-                with Image.open(io.BytesIO(base64.b64decode(encoded,validate=True))) as decoded:
-                    image = decoded.copy()
-            except Exception as exc:
-                raise ValueError('Reference must be an image or a base64-encoded image.') from exc
-        if not isinstance(image,Image.Image): raise ValueError('Invalid reference image')
+        image = decode_image(image)
         image = ImageOps.exif_transpose(image).convert('RGBA')
         bg = Image.new('RGBA', image.size, 'white')
         refs.append(Image.alpha_composite(bg,image).convert('RGB'))

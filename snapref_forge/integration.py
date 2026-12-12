@@ -8,23 +8,44 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from .core import attention, block_map, _rope, _correct
+from .core import attention, block_map, first_block, _rope, _correct
 
 KEY = 'snapref_forge'
 OFF = 'snapref_forge_off'
 
 
-def cleanup_after(original):
+ERROR = '_snapref_error'   # on p: the message of a panel that refused the generation
+
+
+def refuse(p, message):
+    """A panel refuses this generation: remember why. Forge reports an error raised inside a script callback to the
+    console only and goes on, so the panel also interrupts the job, and cleanup_after raises the message from
+    process_images_inner, where the UI and the API show it."""
+    setattr(p,ERROR,message)
+
+
+def cleanup_after(original, attr='_snapref_cleanup', flag='_snapref_guard'):
+    """process_images_inner with a cleanup that also runs when a sampler raises: the panel leaves its release
+    function on p under attr. A generation a panel refused (refuse) ends with the panel's message instead of whatever
+    the interrupted job runs into. flag marks the wrapper, so a script that is loaded again does not wrap twice (the
+    SnapRef Moss panel wraps once more under its own names)."""
     @wraps(original)
     def guarded(p,*args,**kwargs):
         try:
-            return original(p,*args,**kwargs)
+            result = original(p,*args,**kwargs)
+        except Exception as exc:
+            message = p.__dict__.pop(ERROR,None) if hasattr(p,'__dict__') else None
+            if message is None: raise
+            raise RuntimeError(message) from exc
         finally:
-            cleanup = getattr(p,'_snapref_cleanup',None)
+            cleanup = getattr(p,attr,None)
             if cleanup is not None:
-                del p._snapref_cleanup
+                delattr(p,attr)
                 cleanup(p)
-    guarded._snapref_guard = True
+        message = p.__dict__.pop(ERROR,None) if hasattr(p,'__dict__') else None
+        if message is not None: raise RuntimeError(message)
+        return result
+    setattr(guarded,flag,True)
     return guarded
 
 
@@ -39,19 +60,29 @@ def encode_image(image, vae, megapixels):
 
 
 class Session:
-    """One sampling pass. Mode-gated branches (v2s and later, as the ComfyUI node and train/style_branch.py): the
-    mode's reference-stream branches run while the reference is encoded, its target-stream branches only in target
-    forwards that read the reference (only in the batch rows that read it). cs / char activate no branch, and with
-    no branch active every patch computes exactly what it did before."""
+    """One sampling pass. Mode-gated branches (v2s and later, as the ComfyUI node and train/style_branch.py): a
+    mode's reference-stream branches run while a reference of that mode is encoded, the target-stream branches only
+    in target forwards that read the reference (only in the batch rows that read it). cs / char activate no branch,
+    and with no branch active every patch computes exactly what it did before.
 
-    def __init__(self, adapter, refs, context, mode, weights, fidelity=1., in_uncond=False):
-        adapter.check_mode(mode)   # style: a clear error for adapters without a style branch
-        if mode not in adapter.modes: raise ValueError(f'Adapter does not support mode {mode}')
+    mode: one mode for every reference, or a list with a mode per reference (Mix; with Two characters the character
+    pictures are duo / char_duo). mix: a style picture is read from first_block on (core.STYLE_FROM), not before."""
+
+    def __init__(self, adapter, refs, context, mode, weights, fidelity=1., in_uncond=False, mix=False):
+        modes = [mode]*len(refs) if isinstance(mode,str) else list(mode)
+        if len(modes) != len(refs) or len(weights) != len(refs): raise ValueError('One mode and one strength per reference')
+        for m in dict.fromkeys(modes):
+            adapter.check_mode(m)   # style / two characters: a clear error for adapters without the branch
+            if adapter.row_mode(m) not in adapter.modes: raise ValueError(f'Adapter does not support mode {m}')
         if not math.isfinite(fidelity) or not 0 <= fidelity <= 1: raise ValueError('Fidelity must be between 0 and 1')
-        self.adapter, self.refs, self.context, self.mode = adapter, refs, context.detach().cpu(), mode
+        self.adapter, self.refs, self.context = adapter, list(refs), context.detach().cpu()
+        self.modes, self.mode, self.mix = modes, (modes[0] if modes else None), bool(mix)
         self.biases = [math.log(w) for w in weights]
+        self.firsts = [0]*len(refs)   # the first block that reads each reference; set in patch (Mix)
         self.fidelity, self.in_uncond = fidelity, in_uncond
-        self.mode_branches = adapter.branches_for(mode)   # () for cs / char: no branch ever runs
+        # every branch of the modes in use, in metadata order; () for cs / char: no branch ever runs
+        used = {name for m in modes for name in adapter.branches_for(m)}
+        self.mode_branches = tuple(name for name in adapter.branches if name in used)
         self.cache = {}
         self.stream = self.record = self.kv = self.rows = self.row_biases = None
         # branches: the active branch names; reads_ref: this target forward reads the reference; ref_rows: only
@@ -103,12 +134,22 @@ class Session:
             if self.record is not None:
                 self.record[index] = k,v
                 return attn.compute_attention(q,k,v,transformer_options=options)
-            out = attention(q,k,v,self.kv[index],self.sizes,self.biases,self.rows,self.row_biases)
+            # references are ordered by their first block, so the ones this block reads are a prefix (Mix: a style
+            # picture's keys are left out of the call before its first block; every other case reads all of them)
+            count = sum(first <= index for first in self.firsts)
+            if not count:
+                return attn.compute_attention(q,k,v,transformer_options=options)
+            kv,sizes,biases = self.kv[index],self.sizes,self.biases
+            if count < len(sizes):
+                end = sum(sizes[:count])
+                kv,sizes,biases = (kv[0][:,:end],kv[1][:,:end]),sizes[:count],biases[:count]
+            out = attention(q,k,v,kv,sizes,biases,self.rows,self.row_biases)
             return attn.output_dropout(attn.output_proj(out))
         return forward
 
     @torch.inference_mode()
-    def capture(self, dm, ref, x):
+    def capture(self, dm, ref, x, mode=None):
+        mode = self.mode if mode is None else mode
         from backend.utils import pad_to_patch_size
         ref = pad_to_patch_size(ref.to(x),(dm.patch_temporal,dm.patch_spatial,dm.patch_spatial))
         hidden,_,_ = dm.prepare_embedded_sequence(ref,padding_mask=None)
@@ -119,10 +160,11 @@ class Session:
         emb,adaln = dm.t_embedder[1](dm.t_embedder[0](torch.zeros(1,1,device=x.device)).to(hidden.dtype))
         emb = dm.t_embedding_norm(emb)
         if self.adapter.mode_embed is not None:
-            emb = emb + self.adapter.mode_embed[self.adapter.modes.index(self.mode)].to(emb)[None,None,:]
+            row = self.adapter.modes.index(self.adapter.row_mode(mode))   # char_duo: the char row
+            emb = emb + self.adapter.mode_embed[row].to(emb)[None,None,:]
         self.record = [None]*len(dm.blocks)
         self.stream = 'ref'
-        self.branches, self.reads_ref, self.ref_rows = self.mode_branches, False, None   # () for cs / char
+        self.branches, self.reads_ref, self.ref_rows = self.adapter.branches_for(mode), False, None   # () for cs / char
         hidden = hidden.float() if hidden.dtype == torch.float16 else hidden
         for block in dm.blocks:
             hidden = block(hidden,emb,self.context.to(x),rope_emb_L_1_1_D=rope.unsqueeze(1).unsqueeze(0),
@@ -135,6 +177,11 @@ class Session:
     def patch(self, unet):
         dm = unet.get_model_object('diffusion_model')
         mapping = block_map(self.adapter.indices,len(dm.blocks))
+        if self.mix:
+            # stable: in every other case all firsts are 0 and nothing moves
+            firsts = [first_block(mode,len(dm.blocks)) for mode in self.modes]
+            order = sorted(range(len(firsts)),key=firsts.__getitem__)
+            self.refs,self.modes,self.biases,self.firsts = ([seq[i] for i in order] for seq in (self.refs,self.modes,self.biases,firsts))
         m = unet.clone()
         # Resolve before mutating the patcher so unsupported checkpoints fail atomically.
         # Branch LoRAs of this session's mode only: cs / char patch exactly the stream-LoRA modules, as before.
@@ -174,7 +221,7 @@ class Session:
                     if key not in self.cache:
                         for old in list(self.cache):
                             if old[0] == 'kv': del self.cache[old]
-                        records = [self.capture(dm,ref,x) for ref in self.refs]
+                        records = [self.capture(dm,ref,x,mode) for ref,mode in zip(self.refs,self.modes)]
                         sizes = [r[0][0].shape[1] for r in records]
                         if len(records) == 1:
                             combined = records.pop()
